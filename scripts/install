@@ -1,227 +1,71 @@
 #!/bin/bash
 
-# Source YunoHost helpers
+#=================================================
+# IMPORT GENERIC HELPERS
+#=================================================
+
+source _common.sh
 source /usr/share/yunohost/helpers
 
-# Source common script
-source _common.sh
-
 #=================================================
-# RETRIEVE ARGUMENTS
+# INITIALIZE AND VALIDATE SETTINGS
 #=================================================
+ynh_script_progression "Validating installation parameters..."
 
-port=$YNH_APP_ARG_PORT
-protocol=$YNH_APP_ARG_PROTOCOL
-default_route=$YNH_APP_ARG_DEFAULT_ROUTE
-dns_provider=$YNH_APP_ARG_DNS_PROVIDER
-custom_dns=${YNH_APP_ARG_CUSTOM_DNS:-}
+custom_dns="${custom_dns:-}"
+ynh_app_setting_set --key=custom_dns --value="$custom_dns"
 
-domain=$(yunohost domain list --output-as json | jq -r '.main')
-
-if [ "$dns_provider" == "google" ]; then
-    dns_list="8.8.8.8 8.8.4.4"
-elif [ "$dns_provider" == "custom" ]; then
-    dns_list=$(echo "$custom_dns" | tr ',' ' ')
+if [ "$dns_provider" = "custom" ] && [ -z "$custom_dns" ]; then
+    ynh_die "Please provide at least one IPv4 address when custom DNS is selected."
 fi
 
-# Save variables
-ynh_app_setting_set --app=$app --key=port --value=$port
-ynh_app_setting_set --app=$app --key=protocol --value=$protocol
-ynh_app_setting_set --app=$app --key=default_route --value=$default_route
-ynh_app_setting_set --app=$app --key=dns_provider --value="$dns_provider"
-ynh_app_setting_set --app=$app --key=custom_dns --value="$custom_dns"
-ynh_app_setting_set --app=$app --key=domain --value=$domain
+#=================================================
+# PREPARE DIRECTORIES AND HELPER SCRIPTS
+#=================================================
+ynh_script_progression "Setting up application directories and helpers..."
 
+ovpn_prepare_dirs
+ovpn_deploy_helpers_and_web
 
 #=================================================
-# CHECK AND PREPARE
+# GENERATE PKI CERTIFICATES AND INITIAL CONFIG
 #=================================================
+ynh_script_progression "Generating OpenVPN PKI certificates and configuration..."
 
-ynh_script_progression "Preparing installation..."
+"$install_dir/bin/ovpn-ctl" init-pki --domain="$domain"
 
-# Create directories
-mkdir -p "$ovpn_dir"
-mkdir -p "$easy_rsa_dir"
+"$install_dir/bin/ovpn-ctl" init-settings \
+    --domain="$domain" \
+    --port="$port" \
+    --protocol="$protocol" \
+    --default-route="$default_route" \
+    --dns-provider="$dns_provider" \
+    --custom-dns="$custom_dns"
 
-#=================================================
-# SETUP EASY-RSA AND CERTIFICATES
-#=================================================
-ynh_script_progression "Generating certificates..."
-
-# Init PKI
-rm -rf "$easy_rsa_dir"
-make-cadir "$easy_rsa_dir"
-cd "$easy_rsa_dir"
-./easyrsa init-pki
-
-# Build CA (without passphrase)
-EASYRSA_BATCH=1 ./easyrsa build-ca nopass
-
-# Generate server cert and key
-EASYRSA_BATCH=1 ./easyrsa build-server-full server nopass
-
-# Generate DH parameters
-EASYRSA_BATCH=1 ./easyrsa gen-dh
-
-# Generate TLS auth key
-openvpn --genkey secret "$ovpn_dir/ta.key"
-
-# Copy generated keys to server dir
-cp pki/ca.crt "$ovpn_dir/"
-cp pki/private/server.key "$ovpn_dir/"
-cp pki/issued/server.crt "$ovpn_dir/"
-cp pki/dh.pem "$ovpn_dir/"
-
-# Set permissions
-chmod 600 "$ovpn_dir/server.key"
-chmod 600 "$ovpn_dir/ta.key"
+ovpn_configure_sysctl
 
 #=================================================
-# CONFIGURE OPENVPN AND LDAP
+# SYSTEM CONFIGURATION (PHP-FPM, NGINX, SYSTEMD)
 #=================================================
-ynh_script_progression "Configuring OpenVPN..."
+ynh_script_progression "Adding system configurations related to $app..."
 
-# Generate OpenVPN server configuration
-export port=$port
-export protocol=$protocol
-export ovpn_dir=$ovpn_dir
-export app=$app
+ynh_config_add_phpfpm
+ynh_config_add_nginx
+ynh_config_add_systemd
+ovpn_add_ctl_units
+ynh_config_add_logrotate "/var/log/$app/openvpn.log"
 
-# Read certificate content for inline bundling
-export ca_cert=$(cat "$ovpn_dir/ca.crt")
-export server_cert=$(cat "$ovpn_dir/server.crt")
-export server_key=$(cat "$ovpn_dir/server.key")
-export dh_params=$(cat "$ovpn_dir/dh.pem")
-
-if [ "$default_route" = "1" ]; then
-    export default_route_line='push "redirect-gateway def1 bypass-dhcp"'
-else
-    export default_route_line=""
-fi
-
-export dns_list_lines=""
-for dns in $dns_list; do
-    export dns_list_lines="${dns_list_lines}push \"dhcp-option DNS $dns\"\n"
-done
-
-# Generate server.conf manually to avoid sed issues with certificate content
-cat > "$ovpn_dir/server.conf" << EOF
-port $port
-proto $protocol
-dev tun
-<ca>
-$ca_cert
-</ca>
-<cert>
-$server_cert
-</cert>
-<key>
-$server_key
-</key>
-<dh>
-$dh_params
-</dh>
-
-server 10.8.0.0 255.255.255.0
-ifconfig-pool-persist ipp.txt
-
-$default_route_line
-
-$dns_list_lines
-keepalive 10 120
-tls-auth $ovpn_dir/ta.key 0
-cipher AES-256-GCM
-
-user nobody
-group nogroup
-
-persist-key
-persist-tun
-
-status /var/log/openvpn/openvpn-status.log
-log-append /var/log/openvpn/openvpn.log
-verb 3
-explicit-exit-notify 1
-
-plugin /usr/lib/openvpn/openvpn-auth-ldap.so $ovpn_dir/auth-ldap.conf
-verify-client-cert none
-username-as-common-name
-
-script-security 2
-route-up /etc/openvpn/scripts/route-up-$app.sh
-route-pre-down /etc/openvpn/scripts/route-down-$app.sh
-EOF
-
-# Generate client config
-export domain=$domain
-export port=$port
-export protocol=$protocol
-export ovpn_dir=$ovpn_dir
-export ca_cert=$ca_cert
-
-# Generate client config manually
-cat > "$ovpn_dir/openvpn.conf" << EOF
-client
-dev tun
-proto $protocol
-remote $domain $port
-resolv-retry infinite
-nobind
-persist-key
-persist-tun
-<ca>
-$ca_cert
-</ca>
-tls-auth $ovpn_dir/ta.key 1
-remote-cert-tls server
-cipher AES-256-GCM
-auth SHA256
-verb 3
-auth-user-pass
-EOF
-
-# Set permissions for client config
-chown root:root "$ovpn_dir/openvpn.conf"
-chmod 644 "$ovpn_dir/openvpn.conf"
-
-# Create systemd override
-mkdir -p /etc/systemd/system/openvpn-server@.service.d/
-cat > /etc/systemd/system/openvpn-server@.service.d/override.conf << EOF
-[Service]
-ExecStart=
-ExecStart=/usr/sbin/openvpn --config $ovpn_dir/server.conf
-EOF
-systemctl daemon-reload
-ynh_config_add --template="auth-ldap.conf.j2" --destination="$ovpn_dir/auth-ldap.conf"
-
-# Change permissions
-chown -R root:root "$ovpn_dir"
-
-# Configure Firewall
-ynh_script_progression "Configuring firewall..."
-# ynh_port_add --port "$port" --protocol "$protocol"
-
-# Setup NAT / Routing
-mkdir -p /etc/openvpn/scripts
-ynh_config_add --template="route-up.sh.j2" --destination="/etc/openvpn/scripts/route-up-$app.sh"
-ynh_config_add --template="route-down.sh.j2" --destination="/etc/openvpn/scripts/route-down-$app.sh"
-chmod +x /etc/openvpn/scripts/route-up-$app.sh
-chmod +x /etc/openvpn/scripts/route-down-$app.sh
-
-# Enable IP forwarding
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-openvpn-$app.conf
-sysctl -p /etc/sysctl.d/99-openvpn-$app.conf
+yunohost service add "$app" --description="OpenVPN server with LDAP auth and web portal" --needs_exposed_ports="$port" --log="/var/log/$app/openvpn.log"
 
 #=================================================
-# SYSTEMD SERVICE
+# START SYSTEMD SERVICE
 #=================================================
-ynh_script_progression "Starting OpenVPN service..."
+ynh_script_progression "Starting $app's systemd service..."
 
-# Enable and start service
-systemctl enable openvpn-server@$app
-# systemctl start openvpn-server@$app
+ynh_systemctl --service="$app" --action="start" --log_path="/var/log/$app/openvpn.log"
 
 #=================================================
 # END OF SCRIPT
 #=================================================
-ynh_script_progression "Installation completed"
+
+ynh_script_progression "Installation of $app completed"

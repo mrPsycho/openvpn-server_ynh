@@ -1,0 +1,30 @@
+#!/bin/bash
+
+#=================================================
+# IMPORT GENERIC HELPERS
+#=================================================
+
+source _common.sh
+source /usr/share/yunohost/helpers
+
+#=================================================
+# UPDATE URL IN WEB PORTAL AND NGINX
+#=================================================
+ynh_script_progression "Updating $app's URL configuration..."
+
+domain="$new_domain"
+path="$new_path"
+
+ovpn_deploy_helpers_and_web
+
+if [ "$change_domain" = "true" ] || [ "$old_domain" != "$new_domain" ]; then
+    "$install_dir/bin/ovpn-ctl" update-host --old-domain="$old_domain" --new-domain="$new_domain"
+fi
+
+ynh_config_change_url_nginx
+
+#=================================================
+# END OF SCRIPT
+#=================================================
+
+ynh_script_progression "Change of URL completed for $app"

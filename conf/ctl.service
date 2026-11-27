@@ -1,0 +1,32 @@
+[Unit]
+Description=Process privileged admin actions for __APP__
+
+[Service]
+Type=oneshot
+User=__APP__
+Group=__APP__
+ExecStart=+__INSTALL_DIR__/bin/ovpn-ctl process-request
+
+# Sandboxing baseline (ExecStart uses '+' to apply firewall/service changes outside php-fpm namespace)
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProtectClock=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @debug @module @mount @obsolete @reboot @swap @cpu-emulation
+CapabilityBoundingSet=~CAP_RAWIO CAP_MKNOD CAP_SYS_BOOT CAP_SYS_TIME CAP_SYS_MODULE
+
+[Install]
+WantedBy=multi-user.target

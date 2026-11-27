@@ -1,127 +1,101 @@
 #!/bin/bash
 
-# Source YunoHost helpers
+#=================================================
+# IMPORT GENERIC HELPERS
+#=================================================
+
+source _common.sh
 source /usr/share/yunohost/helpers
 
-# Source common script
-source _common.sh
+#=================================================
+# ENSURE DOWNWARD COMPATIBILITY
+#=================================================
+ynh_script_progression "Ensuring downward compatibility..."
 
-ynh_script_progression "Upgrading OpenVPN service..."
+ynh_app_setting_set_default --key=path --value="/openvpn"
+ynh_app_setting_set_default --key=port --value="1194"
+ynh_app_setting_set_default --key=protocol --value="udp"
+ynh_app_setting_set_default --key=default_route --value="1"
+ynh_app_setting_set_default --key=dns_provider --value="google"
+ynh_app_setting_set_default --key=custom_dns --value=""
 
-# Retrieve current settings
-port=$(ynh_app_setting_get --app=$app --key=port)
-protocol=$(ynh_app_setting_get --app=$app --key=protocol)
-default_route=$(ynh_app_setting_get --app=$app --key=default_route)
-dns_provider=$(ynh_app_setting_get --app=$app --key=dns_provider)
-custom_dns=$(ynh_app_setting_get --app=$app --key=custom_dns)
-domain=$(ynh_app_setting_get --app=$app --key=domain)
-
-if [ "$dns_provider" == "google" ]; then
-    dns_list="8.8.8.8 8.8.4.4"
-elif [ "$dns_provider" == "custom" ]; then
-    dns_list=$(echo "$custom_dns" | tr ',' ' ')
+if [ -z "${domain:-}" ]; then
+    domain=$(yunohost domain list --output-as json | jq -r '.main')
+    ynh_app_setting_set --key=domain --value="$domain"
 fi
 
-# Install apt dependencies
-ynh_install_app_dependencies $YNH_APP_DEPENDENCIES
+#=================================================
+# STOP SYSTEMD SERVICE
+#=================================================
+ynh_script_progression "Stopping $app's systemd service..."
 
-# Read certificate content for inline bundling
-ca_cert=$(cat "$ovpn_dir/ca.crt")
-server_cert=$(cat "$ovpn_dir/server.crt")
-server_key=$(cat "$ovpn_dir/server.key")
-dh_params=$(cat "$ovpn_dir/dh.pem")
+ynh_systemctl --service="$app" --action="stop" || true
 
-if [ "$default_route" = "1" ]; then
-    default_route_line='push "redirect-gateway def1 bypass-dhcp"'
+# Clean up legacy pre-2.6.14~ynh1 service/files if present
+if systemctl list-unit-files "openvpn-server@$app.service" >/dev/null 2>&1; then
+    systemctl disable --now "openvpn-server@$app" --quiet 2>/dev/null || true
+fi
+ynh_safe_rm "/etc/systemd/system/openvpn-server@.service.d/override.conf"
+ynh_safe_rm "/etc/openvpn/scripts/route-up-$app.sh"
+ynh_safe_rm "/etc/openvpn/scripts/route-down-$app.sh"
+ynh_safe_rm "/etc/sysctl.d/99-openvpn-$app.conf"
+
+#=================================================
+# UPDATE APPLICATION FILES AND CONFIGURATION
+#=================================================
+ynh_script_progression "Updating $app's configuration and web interface..."
+
+ovpn_prepare_dirs
+ovpn_deploy_helpers_and_web
+
+# Migrate legacy PKI if upgrading from 2.6.3~ynh1
+if [ ! -f "$install_dir/pki/pki/ca.crt" ] && [ -d "/etc/openvpn/easy-rsa/$app/pki" ]; then
+    cp -a "/etc/openvpn/easy-rsa/$app/." "$install_dir/pki/"
+    if [ -f "/etc/openvpn/server/$app/ta.key" ]; then
+        cp -a "/etc/openvpn/server/$app/ta.key" "$install_dir/pki/ta.key"
+    fi
+fi
+ynh_safe_rm "/etc/openvpn/easy-rsa/$app"
+ynh_safe_rm "/etc/openvpn/server/$app"
+
+"$install_dir/bin/ovpn-ctl" init-pki --domain="$domain"
+
+if [ ! -f "$install_dir/conf/settings.json" ]; then
+    "$install_dir/bin/ovpn-ctl" init-settings \
+        --domain="$domain" \
+        --port="$port" \
+        --protocol="$protocol" \
+        --default-route="$default_route" \
+        --dns-provider="$dns_provider" \
+        --custom-dns="$custom_dns"
 else
-    default_route_line=""
+    "$install_dir/bin/ovpn-ctl" render --author="upgrade" --note="Package upgraded"
 fi
 
-dns_list_lines=""
-for dns in $dns_list; do
-    dns_list_lines="${dns_list_lines}push \"dhcp-option DNS $dns\"\n"
-done
+ovpn_configure_sysctl
 
-# Generate server.conf manually
-cat > "$ovpn_dir/server.conf" << EOF
-port $port
-proto $protocol
-dev tun
-<ca>
-$ca_cert
-</ca>
-<cert>
-$server_cert
-</cert>
-<key>
-$server_key
-</key>
-<dh>
-$dh_params
-</dh>
+#=================================================
+# UPDATE SYSTEM CONFIGURATIONS
+#=================================================
+ynh_script_progression "Updating system configurations related to $app..."
 
-server 10.8.0.0 255.255.255.0
-ifconfig-pool-persist ipp.txt
+ynh_config_add_phpfpm
+ynh_config_add_nginx
+ynh_config_add_systemd
+ovpn_add_ctl_units
+ynh_config_add_logrotate "/var/log/$app/openvpn.log"
 
-$default_route_line
+yunohost service add "$app" --description="OpenVPN server with LDAP auth and web portal" --needs_exposed_ports="$port" --log="/var/log/$app/openvpn.log"
 
-$dns_list_lines
-keepalive 10 120
-tls-auth $ovpn_dir/ta.key 0
-cipher AES-256-GCM
+#=================================================
+# START SYSTEMD SERVICE
+#=================================================
+ynh_script_progression "Starting $app's systemd service..."
 
-user nobody
-group nogroup
+ynh_systemctl --service="$app" --action="start" --log_path="/var/log/$app/openvpn.log"
 
-persist-key
-persist-tun
+#=================================================
+# END OF SCRIPT
+#=================================================
 
-status /var/log/openvpn/openvpn-status.log
-log-append /var/log/openvpn/openvpn.log
-verb 3
-explicit-exit-notify 1
-
-plugin /usr/lib/openvpn/openvpn-auth-ldap.so $ovpn_dir/auth-ldap.conf
-verify-client-cert none
-username-as-common-name
-
-script-security 2
-route-up /etc/openvpn/scripts/route-up-$app.sh
-route-pre-down /etc/openvpn/scripts/route-down-$app.sh
-EOF
-
-# Regenerate client config
-cat > "$ovpn_dir/openvpn.conf" << EOF
-client
-dev tun
-proto $protocol
-remote $domain $port
-resolv-retry infinite
-nobind
-persist-key
-persist-tun
-<ca>
-$ca_cert
-</ca>
-tls-auth $ovpn_dir/ta.key 1
-remote-cert-tls server
-cipher AES-256-GCM
-auth SHA256
-verb 3
-auth-user-pass
-EOF
-
-ynh_config_add --template="auth-ldap.conf.j2" --destination="$ovpn_dir/auth-ldap.conf"
-
-ynh_config_add --template="route-up.sh.j2" --destination="/etc/openvpn/scripts/route-up-$app.sh"
-ynh_config_add --template="route-down.sh.j2" --destination="/etc/openvpn/scripts/route-down-$app.sh"
-
-chown -R root:root "$ovpn_dir"
-chmod +x /etc/openvpn/scripts/route-up-$app.sh
-chmod +x /etc/openvpn/scripts/route-down-$app.sh
-
-# Restart service
-systemctl daemon-reload
-systemctl restart openvpn-server@$app
-
-ynh_script_progression "Upgrade completed"
+ynh_script_progression "Upgrade of $app completed"

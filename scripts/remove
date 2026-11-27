@@ -1,38 +1,49 @@
 #!/bin/bash
 
-# Source YunoHost helpers
+#=================================================
+# IMPORT GENERIC HELPERS
+#=================================================
+
+source _common.sh
 source /usr/share/yunohost/helpers
 
-# Source common script
-source _common.sh
+#=================================================
+# STOP AND REMOVE SYSTEMD SERVICES
+#=================================================
+ynh_script_progression "Stopping and removing systemd services..."
 
-ynh_script_progression "Removing OpenVPN service..."
-
-port=$(ynh_app_setting_get --app=$app --key=port)
-protocol=$(ynh_app_setting_get --app=$app --key=protocol)
-domain=$(ynh_app_setting_get --app=$app --key=domain)
-
-systemctl stop openvpn-server@$app
-systemctl disable openvpn-server@$app
-
-# Remove iptables rules
-if [ -f "/etc/openvpn/scripts/route-down-$app.sh" ]; then
-    /etc/openvpn/scripts/route-down-$app.sh || true
+if ynh_hide_warnings yunohost service status "$app" >/dev/null; then
+    yunohost service remove "$app"
 fi
-rm -f /etc/openvpn/scripts/route-up-$app.sh
-rm -f /etc/openvpn/scripts/route-down-$app.sh
 
-# Remove sysctl
-rm -f /etc/sysctl.d/99-openvpn-$app.conf
-sysctl -p || true
+ynh_config_remove_systemd
+ovpn_remove_ctl_units
+ynh_config_remove_logrotate
 
-# Remove firewall rules
-# if [ -n "$port" ] && [ -n "$protocol" ]; then
-#     ynh_port_remove --port="$port" --protocol="$protocol"
-# fi
+if [ -x "${install_dir:-}/bin/ovpn-firewall" ]; then
+    "$install_dir/bin/ovpn-firewall" down || true
+fi
 
-# Remove directories
-rm -rf "$ovpn_dir"
-rm -rf "$easy_rsa_dir"
+#=================================================
+# REMOVE WEB AND SYSTEM CONFIGURATIONS
+#=================================================
+ynh_script_progression "Removing system configurations related to $app..."
 
-ynh_script_progression "Removal completed"
+ynh_config_remove_nginx
+ynh_config_remove_phpfpm
+
+ynh_safe_rm "/etc/sysctl.d/99-$app.conf"
+
+# Clean up any legacy files if present
+ynh_safe_rm "/etc/sysctl.d/99-openvpn-$app.conf"
+ynh_safe_rm "/etc/openvpn/scripts/route-up-$app.sh"
+ynh_safe_rm "/etc/openvpn/scripts/route-down-$app.sh"
+ynh_safe_rm "/etc/openvpn/server/$app"
+ynh_safe_rm "/etc/openvpn/easy-rsa/$app"
+ynh_safe_rm "/etc/systemd/system/openvpn-server@.service.d/override.conf"
+
+#=================================================
+# END OF SCRIPT
+#=================================================
+
+ynh_script_progression "Removal of $app completed"

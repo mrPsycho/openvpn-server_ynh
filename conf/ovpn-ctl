@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""Privileged management controller for __APP__ (PKI, config versions, rollback, and runtime actions)."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import ipaddress
+import json
+import os
+import pwd
+import grp
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+APP = "__APP__"
+INSTALL_DIR = Path("__INSTALL_DIR__")
+CONF_DIR = INSTALL_DIR / "conf"
+HISTORY_FILE = CONF_DIR / "history" / "versions.json"
+SETTINGS_FILE = CONF_DIR / "settings.json"
+SERVER_CONF = CONF_DIR / "server.conf"
+CLIENT_OVPN = CONF_DIR / "client-base.ovpn"
+LEGACY_OVPN = CONF_DIR / "openvpn.conf"
+AUTH_LDAP_CONF = CONF_DIR / "auth-ldap.conf"
+PKI_BASE = INSTALL_DIR / "pki"
+TA_KEY = PKI_BASE / "ta.key"
+RUNTIME_DIR = INSTALL_DIR / "runtime"
+REQ_FILE = RUNTIME_DIR / "ctl.request.json"
+RES_FILE = RUNTIME_DIR / "ctl.result.json"
+MGMT_SOCK = RUNTIME_DIR / "mgmt.sock"
+LOG_FILE = Path(f"/var/log/{APP}/openvpn.log")
+YNH_SETTINGS_YML = Path(f"/etc/yunohost/apps/{APP}/settings.yml")
+
+MAX_HISTORY = 3
+TUN_DEV = "tun_ynh_ovpn"
+LDAP_PLUGIN = "/usr/lib/openvpn/openvpn-auth-ldap.so"
+
+DNS_PRESETS: dict[str, list[str]] = {
+    "google": ["8.8.8.8", "8.8.4.4"],
+    "cloudflare": ["1.1.1.1", "1.0.0.1"],
+    "quad9": ["9.9.9.9", "149.112.112.112"],
+}
+
+FORBIDDEN_DIRECTIVES_RE = re.compile(
+    r"^\s*(?:script-security|up|down|route-up|route-pre-down|tls-verify|"
+    r"ipchange|client-connect|client-disconnect|learn-address|"
+    r"auth-user-pass-verify|iproute|plugin|management|status|status-version|"
+    r"user|group|chroot|daemon|writepid|log|log-append)\b",
+    re.IGNORECASE,
+)
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def app_ids() -> tuple[int, int]:
+    try:
+        uid = pwd.getpwnam(APP).pw_uid
+        gid = grp.getgrnam(APP).gr_gid
+        return uid, gid
+    except KeyError:
+        return os.getuid(), os.getgid()
+
+
+def chown_app(path: Path, mode: int | None = None) -> None:
+    uid, gid = app_ids()
+    try:
+        os.chown(path, uid, gid)
+    except PermissionError:
+        pass
+    if mode is not None:
+        path.chmod(mode)
+
+
+def chown_tree_app(root: Path) -> None:
+    uid, gid = app_ids()
+    for dirpath, dirnames, filenames in os.walk(root):
+        p = Path(dirpath)
+        try:
+            os.chown(p, uid, gid)
+        except PermissionError:
+            pass
+        for fn in filenames:
+            fp = p / fn
+            if fp.is_symlink():
+                continue
+            try:
+                os.chown(fp, uid, gid)
+            except PermissionError:
+                pass
+
+
+def atomic_write(path: Path, content: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    tmp.write_text(content, encoding="utf-8")
+    chown_app(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_pki_files() -> dict[str, str]:
+    ca = (PKI_BASE / "pki" / "ca.crt").read_text(encoding="utf-8").strip()
+    cert_raw = (PKI_BASE / "pki" / "issued" / "server.crt").read_text(encoding="utf-8")
+    m = re.search(r"(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)", cert_raw, re.S)
+    cert = m.group(1).strip() if m else cert_raw.strip()
+    key = (PKI_BASE / "pki" / "private" / "server.key").read_text(encoding="utf-8").strip()
+    ta = TA_KEY.read_text(encoding="utf-8").strip()
+    return {"ca": ca, "cert": cert, "key": key, "ta": ta}
+
+
+def default_settings(domain: str = "vpn.example.org") -> dict[str, Any]:
+    return {
+        "mode": "guided",
+        "vpn_host": domain,
+        "port": 1194,
+        "protocol": "udp",
+        "subnet": "10.8.0.0",
+        "netmask": "255.255.255.0",
+        "default_route": True,
+        "dns_provider": "google",
+        "custom_dns": "",
+        "cipher": "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305",
+        "tls_mode": "tls-crypt",
+        "client_to_client": False,
+        "duplicate_cn": True,
+        "keepalive_ping": 10,
+        "keepalive_timeout": 120,
+        "mtu": "",
+        "extra_server_config": "",
+        "extra_client_config": "",
+        "raw_server_config": "",
+    }
+
+
+def load_settings() -> dict[str, Any]:
+    base = default_settings()
+    if SETTINGS_FILE.is_file():
+        try:
+            loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                base.update(loaded)
+        except Exception:
+            pass
+    return base
+
+
+def validate_and_normalize_settings(raw: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    cfg = copy.deepcopy(current)
+    mode = str(raw.get("mode", cfg.get("mode", "guided"))).strip().lower()
+    if mode not in ("guided", "raw"):
+        raise ValueError("Invalid configuration mode (must be 'guided' or 'raw').")
+    cfg["mode"] = mode
+
+    vpn_host = str(raw.get("vpn_host", cfg.get("vpn_host", ""))).strip()
+    if not vpn_host or not re.match(r"^[a-zA-Z0-9._:-]{1,253}$", vpn_host):
+        raise ValueError("Invalid VPN hostname or IP address.")
+    cfg["vpn_host"] = vpn_host
+
+    try:
+        port = int(raw.get("port", cfg.get("port", 1194)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Port must be an integer between 1 and 65535.") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError("Port must be between 1 and 65535.")
+    cfg["port"] = port
+
+    proto = str(raw.get("protocol", cfg.get("protocol", "udp"))).strip().lower()
+    if proto not in ("udp", "tcp"):
+        raise ValueError("Protocol must be 'udp' or 'tcp'.")
+    cfg["protocol"] = proto
+
+    subnet = str(raw.get("subnet", cfg.get("subnet", "10.8.0.0"))).strip()
+    netmask = str(raw.get("netmask", cfg.get("netmask", "255.255.255.0"))).strip()
+    try:
+        net = ipaddress.IPv4Network(f"{subnet}/{netmask}", strict=False)
+    except Exception as exc:
+        raise ValueError(f"Invalid IPv4 VPN subnet/netmask ({subnet} / {netmask}).") from exc
+    if net.prefixlen > 29 or net.prefixlen < 16:
+        raise ValueError("VPN subnet prefix length must be between /16 and /29.")
+    cfg["subnet"] = str(net.network_address)
+    cfg["netmask"] = str(net.netmask)
+
+    cfg["default_route"] = bool(raw.get("default_route", cfg.get("default_route", True)))
+
+    dns_provider = str(raw.get("dns_provider", cfg.get("dns_provider", "google"))).strip().lower()
+    if dns_provider not in ("google", "cloudflare", "quad9", "custom", "none"):
+        raise ValueError("Invalid DNS provider.")
+    cfg["dns_provider"] = dns_provider
+
+    custom_dns_raw = str(raw.get("custom_dns", cfg.get("custom_dns", ""))).strip()
+    custom_ips: list[str] = []
+    if custom_dns_raw:
+        for tok in re.split(r"[\s,;]+", custom_dns_raw):
+            if not tok:
+                continue
+            try:
+                ip = ipaddress.IPv4Address(tok)
+            except Exception as exc:
+                raise ValueError(f"Invalid custom DNS IPv4 address: '{tok}'.") from exc
+            custom_ips.append(str(ip))
+    if dns_provider == "custom" and not custom_ips:
+        raise ValueError("At least one valid IPv4 address is required when DNS provider is set to 'custom'.")
+    cfg["custom_dns"] = ", ".join(custom_ips)
+
+    cipher = str(raw.get("cipher", cfg.get("cipher", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"))).strip()
+    if not cipher or not re.match(r"^[A-Za-z0-9_:-]{3,128}$", cipher):
+        raise ValueError("Invalid data-ciphers list.")
+    cfg["cipher"] = cipher
+
+    tls_mode = str(raw.get("tls_mode", cfg.get("tls_mode", "tls-crypt"))).strip().lower()
+    if tls_mode not in ("tls-crypt", "tls-auth"):
+        raise ValueError("TLS mode must be 'tls-crypt' or 'tls-auth'.")
+    cfg["tls_mode"] = tls_mode
+
+    cfg["client_to_client"] = bool(raw.get("client_to_client", cfg.get("client_to_client", False)))
+    cfg["duplicate_cn"] = bool(raw.get("duplicate_cn", cfg.get("duplicate_cn", True)))
+
+    try:
+        ka_ping = int(raw.get("keepalive_ping", cfg.get("keepalive_ping", 10)))
+        ka_timeout = int(raw.get("keepalive_timeout", cfg.get("keepalive_timeout", 120)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Keepalive values must be integers.") from exc
+    if not (1 <= ka_ping <= 300) or not (ka_ping * 2 <= ka_timeout <= 3600):
+        raise ValueError("Keepalive ping must be 1..300s and timeout at least 2x ping (up to 3600s).")
+    cfg["keepalive_ping"] = ka_ping
+    cfg["keepalive_timeout"] = ka_timeout
+
+    mtu_str = str(raw.get("mtu", cfg.get("mtu", ""))).strip()
+    if mtu_str:
+        try:
+            mtu_val = int(mtu_str)
+        except ValueError as exc:
+            raise ValueError("MTU must be an integer between 1200 and 9000 (or empty for default).") from exc
+        if not (1200 <= mtu_val <= 9000):
+            raise ValueError("MTU must be between 1200 and 9000.")
+        cfg["mtu"] = str(mtu_val)
+    else:
+        cfg["mtu"] = ""
+
+    extra_srv = str(raw.get("extra_server_config", cfg.get("extra_server_config", ""))).replace("\r\n", "\n").strip()
+    for line in extra_srv.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        if FORBIDDEN_DIRECTIVES_RE.match(s):
+            raise ValueError(f"Directive not permitted in extra server options: '{s.split()[0]}'.")
+    cfg["extra_server_config"] = extra_srv
+
+    extra_cli = str(raw.get("extra_client_config", cfg.get("extra_client_config", ""))).replace("\r\n", "\n").strip()
+    for line in extra_cli.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        if FORBIDDEN_DIRECTIVES_RE.match(s):
+            raise ValueError(f"Directive not permitted in extra client options: '{s.split()[0]}'.")
+    cfg["extra_client_config"] = extra_cli
+
+    if mode == "raw":
+        raw_srv = str(raw.get("raw_server_config", cfg.get("raw_server_config", ""))).replace("\r\n", "\n").strip()
+        if not raw_srv:
+            raise ValueError("Raw server.conf content cannot be empty in raw mode.")
+        sanitized_lines: list[str] = []
+        in_pem_block = False
+        for line in raw_srv.splitlines():
+            s = line.strip()
+            if re.match(r"^<(?:ca|cert|key|dh|tls-crypt|tls-auth)>\s*$", s, re.I):
+                in_pem_block = True
+                sanitized_lines.append(line)
+                continue
+            if re.match(r"^</(?:ca|cert|key|dh|tls-crypt|tls-auth)>\s*$", s, re.I):
+                in_pem_block = False
+                sanitized_lines.append(line)
+                continue
+            if not in_pem_block and s and not s.startswith(("#", ";")):
+                # Allow plugin line only if it points exclusively to our LDAP plugin & auth-ldap.conf
+                if re.match(r"^plugin\b", s, re.I):
+                    expected_plugin = f"plugin {LDAP_PLUGIN} {AUTH_LDAP_CONF}"
+                    if re.sub(r"\s+", " ", s) != expected_plugin:
+                        raise ValueError(f"Only the managed LDAP plugin ('{expected_plugin}') is allowed.")
+                elif FORBIDDEN_DIRECTIVES_RE.match(s):
+                    raise ValueError(
+                        f"Directive '{s.split()[0]}' is managed automatically by systemd/service wrapper and cannot be overridden in raw mode."
+                    )
+                m_port = re.match(r"^port\s+(\d+)\b", s)
+                if m_port:
+                    p_val = int(m_port.group(1))
+                    if not (1 <= p_val <= 65535):
+                        raise ValueError("Port in raw server.conf must be between 1 and 65535.")
+                    cfg["port"] = p_val
+                m_proto = re.match(r"^proto\s+(udp|tcp)\b", s, re.I)
+                if m_proto:
+                    cfg["protocol"] = m_proto.group(1).lower()
+                m_sub = re.match(r"^server\s+(\S+)\s+(\S+)\b", s)
+                if m_sub:
+                    cfg["subnet"] = m_sub.group(1)
+                    cfg["netmask"] = m_sub.group(2)
+            sanitized_lines.append(line)
+        cfg["raw_server_config"] = "\n".join(sanitized_lines) + "\n"
+
+    return cfg
+
+
+def resolve_dns_servers(cfg: dict[str, Any]) -> list[str]:
+    provider = cfg.get("dns_provider", "google")
+    if provider in DNS_PRESETS:
+        return DNS_PRESETS[provider]
+    if provider == "custom":
+        return [ip.strip() for ip in cfg.get("custom_dns", "").split(",") if ip.strip()]
+    return []
+
+
+def build_guided_server_conf(cfg: dict[str, Any], pki: dict[str, str]) -> str:
+    primary_cipher = cfg["cipher"].split(":")[0]
+    lines: list[str] = [
+        f"# OpenVPN Server configuration for {APP} (managed by Web UI / ovpn-ctl)",
+        f"port {cfg['port']}",
+        f"proto {cfg['protocol']}",
+        f"dev {TUN_DEV}",
+        "dev-type tun",
+        "topology subnet",
+        "dh none",
+        "",
+        f"server {cfg['subnet']} {cfg['netmask']}",
+        f"ifconfig-pool-persist {CONF_DIR}/ipp.txt",
+        "",
+    ]
+
+    if cfg.get("default_route", True):
+        lines.append('push "redirect-gateway def1 bypass-dhcp"')
+
+    for dns_ip in resolve_dns_servers(cfg):
+        lines.append(f'push "dhcp-option DNS {dns_ip}"')
+
+    if cfg.get("client_to_client", False):
+        lines.append("client-to-client")
+    if cfg.get("duplicate_cn", True):
+        lines.append("duplicate-cn")
+    if cfg.get("mtu"):
+        lines.append(f"tun-mtu {cfg['mtu']}")
+
+    lines.extend([
+        "",
+        f"keepalive {cfg['keepalive_ping']} {cfg['keepalive_timeout']}",
+        f"data-ciphers {cfg['cipher']}",
+        f"cipher {primary_cipher}",
+        "auth SHA256",
+        "persist-key",
+        "persist-tun",
+        "verb 3",
+    ])
+
+    if cfg["protocol"] == "udp":
+        lines.append("explicit-exit-notify 1")
+
+    lines.extend([
+        "",
+        f"plugin {LDAP_PLUGIN} {AUTH_LDAP_CONF}",
+        "verify-client-cert none",
+        "username-as-common-name",
+    ])
+
+    if cfg.get("extra_server_config"):
+        lines.extend(["", "# Extra administrator directives", cfg["extra_server_config"]])
+
+    lines.extend([
+        "",
+        "<ca>",
+        pki["ca"],
+        "</ca>",
+        "<cert>",
+        pki["cert"],
+        "</cert>",
+        "<key>",
+        pki["key"],
+        "</key>",
+    ])
+
+    if cfg.get("tls_mode") == "tls-auth":
+        lines.extend([
+            "key-direction 0",
+            "<tls-auth>",
+            pki["ta"],
+            "</tls-auth>",
+        ])
+    else:
+        lines.extend([
+            "<tls-crypt>",
+            pki["ta"],
+            "</tls-crypt>",
+        ])
+
+    return "\n".join(lines) + "\n"
+
+
+def refresh_inline_certs_in_raw(raw_conf: str, pki: dict[str, str]) -> str:
+    updated = re.sub(r"<ca>.*?</ca>", f"<ca>\n{pki['ca']}\n</ca>", raw_conf, flags=re.S)
+    updated = re.sub(r"<cert>.*?</cert>", f"<cert>\n{pki['cert']}\n</cert>", updated, flags=re.S)
+    updated = re.sub(r"<key>.*?</key>", f"<key>\n{pki['key']}\n</key>", updated, flags=re.S)
+    if "<tls-crypt>" in updated:
+        updated = re.sub(r"<tls-crypt>.*?</tls-crypt>", f"<tls-crypt>\n{pki['ta']}\n</tls-crypt>", updated, flags=re.S)
+    elif "<tls-auth>" in updated:
+        updated = re.sub(r"<tls-auth>.*?</tls-auth>", f"<tls-auth>\n{pki['ta']}\n</tls-auth>", updated, flags=re.S)
+    return updated
+
+
+def build_client_ovpn(cfg: dict[str, Any], pki: dict[str, str]) -> str:
+    primary_cipher = cfg["cipher"].split(":")[0]
+    lines: list[str] = [
+        "client",
+        "dev tun",
+        f"proto {cfg['protocol']}",
+        f"remote {cfg['vpn_host']} {cfg['port']}",
+        "resolv-retry infinite",
+        "nobind",
+        "persist-key",
+        "persist-tun",
+        "remote-cert-tls server",
+        f"data-ciphers {cfg['cipher']}",
+        f"cipher {primary_cipher}",
+        "auth SHA256",
+        "auth-user-pass",
+        "auth-nocache",
+        "verb 3",
+    ]
+    if cfg["protocol"] == "udp":
+        lines.append("explicit-exit-notify")
+    if cfg.get("mtu"):
+        lines.append(f"tun-mtu {cfg['mtu']}")
+    if cfg.get("extra_client_config"):
+        lines.extend(["", "# Extra client directives", cfg["extra_client_config"]])
+
+    lines.extend([
+        "",
+        "<ca>",
+        pki["ca"],
+        "</ca>",
+    ])
+
+    if cfg.get("tls_mode") == "tls-auth":
+        lines.extend([
+            "key-direction 1",
+            "<tls-auth>",
+            pki["ta"],
+            "</tls-auth>",
+        ])
+    else:
+        lines.extend([
+            "<tls-crypt>",
+            pki["ta"],
+            "</tls-crypt>",
+        ])
+
+    return "\n".join(lines) + "\n"
+
+
+def render_configs(cfg: dict[str, Any], pki: dict[str, str] | None = None) -> tuple[str, str]:
+    if pki is None:
+        pki = read_pki_files()
+    if cfg.get("mode") == "raw" and cfg.get("raw_server_config"):
+        srv = refresh_inline_certs_in_raw(cfg["raw_server_config"], pki)
+        cfg["raw_server_config"] = srv
+    else:
+        srv = build_guided_server_conf(cfg, pki)
+        cfg["raw_server_config"] = srv
+    cli = build_client_ovpn(cfg, pki)
+    return srv, cli
+
+
+def load_history() -> list[dict[str, Any]]:
+    if HISTORY_FILE.is_file():
+        try:
+            items = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(items, list):
+                return items
+        except Exception:
+            pass
+    return []
+
+
+def record_history(
+    cfg: dict[str, Any],
+    server_conf: str,
+    client_ovpn: str,
+    author: str = "system",
+    note: str = "",
+) -> dict[str, Any]:
+    history = load_history()
+    next_num = max((int(item.get("number", 0)) for item in history), default=0) + 1
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    entry = {
+        "id": f"v{next_num}-{stamp}",
+        "number": next_num,
+        "created_at": now_iso(),
+        "author": author,
+        "note": note or f"{cfg['protocol'].upper()}/{cfg['port']} ({cfg['subnet']})",
+        "summary": {
+            "mode": cfg.get("mode", "guided"),
+            "vpn_host": cfg.get("vpn_host", ""),
+            "port": cfg.get("port", 1194),
+            "protocol": cfg.get("protocol", "udp"),
+            "subnet": f"{cfg.get('subnet', '10.8.0.0')}/{cfg.get('netmask', '255.255.255.0')}",
+            "default_route": bool(cfg.get("default_route", True)),
+            "dns_provider": cfg.get("dns_provider", "google"),
+            "tls_mode": cfg.get("tls_mode", "tls-crypt"),
+        },
+        "settings": copy.deepcopy(cfg),
+        "server_conf": server_conf,
+        "client_ovpn": client_ovpn,
+    }
+    history.insert(0, entry)
+    history = history[:MAX_HISTORY]
+    atomic_write(HISTORY_FILE, json.dumps(history, indent=2) + "\n", mode=0o600)
+    return entry
+
+
+def write_active_files(cfg: dict[str, Any], server_conf: str, client_ovpn: str) -> None:
+    atomic_write(SETTINGS_FILE, json.dumps(cfg, indent=2) + "\n", mode=0o600)
+    atomic_write(SERVER_CONF, server_conf, mode=0o600)
+    atomic_write(CLIENT_OVPN, client_ovpn, mode=0o600)
+    atomic_write(LEGACY_OVPN, client_ovpn, mode=0o600)
+
+
+def sync_yunohost_port_and_settings(old_port: int | None, cfg: dict[str, Any]) -> None:
+    new_port = int(cfg["port"])
+    if old_port and old_port != new_port and shutil.which("yunohost"):
+        subprocess.run(
+            ["yunohost", "firewall", "allow", "Both", str(new_port), "--no-upnp"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["yunohost", "firewall", "disallow", "Both", str(old_port)],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    if YNH_SETTINGS_YML.is_file():
+        try:
+            txt = YNH_SETTINGS_YML.read_text(encoding="utf-8")
+            updates = {
+                "port": str(cfg["port"]),
+                "protocol": str(cfg["protocol"]),
+                "default_route": "1" if cfg.get("default_route") else "0",
+                "dns_provider": str(cfg.get("dns_provider", "google")),
+                "custom_dns": str(cfg.get("custom_dns", "")),
+            }
+            for k, v in updates.items():
+                escaped = v.replace("'", "''")
+                line_val = f"{k}: '{escaped}'" if (not v or any(c in v for c in " :#,")) else f"{k}: {v}"
+                if re.search(rf"^{re.escape(k)}:\s*.*$", txt, flags=re.M):
+                    txt = re.sub(rf"^{re.escape(k)}:\s*.*$", line_val, txt, flags=re.M)
+                else:
+                    txt = txt.rstrip("\n") + f"\n{line_val}\n"
+            YNH_SETTINGS_YML.write_text(txt, encoding="utf-8")
+        except Exception:
+            pass
+
+
+def tail_failure_logs(lines: int = 25) -> str:
+    chunks: list[str] = []
+    if LOG_FILE.is_file():
+        try:
+            log_lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+            chunks.extend(log_lines[-lines:])
+        except Exception:
+            pass
+    if not chunks:
+        proc = subprocess.run(
+            ["journalctl", "-u", APP, "-n", str(lines), "--no-pager"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.stdout:
+            chunks.extend(proc.stdout.strip().splitlines())
+    return "\n".join(chunks[-lines:])
+
+
+def restart_and_verify_service() -> tuple[bool, str]:
+    proc = subprocess.run(
+        ["systemctl", "restart", APP],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=45,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "systemctl restart failed").strip()
+        return False, f"{err}\n{tail_failure_logs()}".strip()
+
+    time.sleep(1.2)
+    chk = subprocess.run(["systemctl", "is-active", "--quiet", APP], check=False)
+    if chk.returncode != 0:
+        return False, tail_failure_logs() or "OpenVPN service exited shortly after start."
+    return True, ""
+
+
+def init_pki(force: bool = False, domain: str = "") -> None:
+    ca_crt = PKI_BASE / "pki" / "ca.crt"
+    srv_crt = PKI_BASE / "pki" / "issued" / "server.crt"
+    if ca_crt.is_file() and srv_crt.is_file() and TA_KEY.is_file() and not force:
+        chown_tree_app(PKI_BASE)
+        chown_app(PKI_BASE, 0o700)
+        chown_app(TA_KEY, 0o600)
+        return
+
+    if PKI_BASE.exists():
+        shutil.rmtree(PKI_BASE)
+    PKI_BASE.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["make-cadir", str(PKI_BASE)], check=True)
+
+    env = os.environ.copy()
+    env["EASYRSA_BATCH"] = "1"
+    env["EASYRSA_REQ_CN"] = f"OpenVPN-CA-{domain}" if domain else f"OpenVPN-CA-{APP}"
+
+    subprocess.run(["./easyrsa", "init-pki"], cwd=PKI_BASE, env=env, check=True)
+    subprocess.run(["./easyrsa", "build-ca", "nopass"], cwd=PKI_BASE, env=env, check=True)
+
+    srv_env = env.copy()
+    srv_env.pop("EASYRSA_REQ_CN", None)
+    subprocess.run(["./easyrsa", "build-server-full", "server", "nopass"], cwd=PKI_BASE, env=srv_env, check=True)
+    subprocess.run(["openvpn", "--genkey", "secret", str(TA_KEY)], check=True)
+
+    chown_tree_app(PKI_BASE)
+    chown_app(PKI_BASE, 0o700)
+    chown_app(TA_KEY, 0o600)
+    chown_app(PKI_BASE / "pki" / "private" / "ca.key", 0o600)
+    chown_app(PKI_BASE / "pki" / "private" / "server.key", 0o600)
+
+
+def renew_server_certificate() -> None:
+    if not (PKI_BASE / "pki" / "ca.crt").is_file():
+        raise RuntimeError("PKI directory is not initialized; run full PKI regeneration instead.")
+    env = os.environ.copy()
+    env["EASYRSA_BATCH"] = "1"
+    env["EASYRSA_CERT_RENEW"] = "10000"
+    subprocess.run(["./easyrsa", "renew", "server", "nopass"], cwd=PKI_BASE, env=env, check=True)
+    chown_tree_app(PKI_BASE)
+    chown_app(PKI_BASE / "pki" / "private" / "server.key", 0o600)
+
+
+def disconnect_client_via_mgmt(target: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9._:@-]", "", target)
+    if not clean:
+        raise ValueError("Invalid client identifier.")
+    if not MGMT_SOCK.exists():
+        raise RuntimeError("OpenVPN management socket is not available (is the service running?).")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(4.0)
+        sock.connect(str(MGMT_SOCK))
+        try:
+            sock.recv(4096)
+        except socket.timeout:
+            pass
+        sock.sendall(f"kill {clean}\nquit\n".encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            try:
+                data = sock.recv(4096)
+            except socket.timeout:
+                break
+            if not data:
+                break
+            chunks.append(data)
+    resp = b"".join(chunks).decode("utf-8", errors="replace")
+    for line in resp.splitlines():
+        if line.startswith(("SUCCESS:", "ERROR:")):
+            return line.strip()
+    return "Disconnect signal sent."
+
+
+def handle_apply_config(payload: dict[str, Any], author: str) -> dict[str, Any]:
+    prev_cfg = load_settings()
+    prev_port = int(prev_cfg.get("port", 1194))
+    prev_srv = SERVER_CONF.read_text(encoding="utf-8") if SERVER_CONF.is_file() else ""
+    prev_cli = CLIENT_OVPN.read_text(encoding="utf-8") if CLIENT_OVPN.is_file() else ""
+
+    new_cfg = validate_and_normalize_settings(payload, prev_cfg)
+    new_srv, new_cli = render_configs(new_cfg)
+
+    write_active_files(new_cfg, new_srv, new_cli)
+    sync_yunohost_port_and_settings(prev_port, new_cfg)
+
+    ok, err_log = restart_and_verify_service()
+    if not ok:
+        if prev_srv and prev_cli:
+            write_active_files(prev_cfg, prev_srv, prev_cli)
+            sync_yunohost_port_and_settings(int(new_cfg["port"]), prev_cfg)
+            subprocess.run(["systemctl", "restart", APP], check=False, timeout=30)
+        return {
+            "ok": False,
+            "rolled_back": True,
+            "message": "OpenVPN failed to start with the new configuration. Automatically rolled back to the previous working configuration.",
+            "log": err_log,
+        }
+
+    note = str(payload.get("version_note", "")).strip()[:120]
+    entry = record_history(new_cfg, new_srv, new_cli, author=author, note=note)
+    return {
+        "ok": True,
+        "version_id": entry["id"],
+        "message": f"Configuration applied and saved as version #{entry['number']}.",
+    }
+
+
+def handle_rollback(version_id: str, author: str) -> dict[str, Any]:
+    history = load_history()
+    target = next((item for item in history if item.get("id") == version_id), None)
+    if not target:
+        raise ValueError(f"Configuration version '{version_id}' not found in history.")
+
+    prev_cfg = load_settings()
+    prev_port = int(prev_cfg.get("port", 1194))
+    prev_srv = SERVER_CONF.read_text(encoding="utf-8") if SERVER_CONF.is_file() else ""
+    prev_cli = CLIENT_OVPN.read_text(encoding="utf-8") if CLIENT_OVPN.is_file() else ""
+
+    restored_cfg = copy.deepcopy(target["settings"])
+    # Refresh inline certs from current PKI so rollback never reintroduces expired/revoked certs
+    restored_srv, restored_cli = render_configs(restored_cfg)
+
+    write_active_files(restored_cfg, restored_srv, restored_cli)
+    sync_yunohost_port_and_settings(prev_port, restored_cfg)
+
+    ok, err_log = restart_and_verify_service()
+    if not ok:
+        if prev_srv and prev_cli:
+            write_active_files(prev_cfg, prev_srv, prev_cli)
+            sync_yunohost_port_and_settings(int(restored_cfg["port"]), prev_cfg)
+            subprocess.run(["systemctl", "restart", APP], check=False, timeout=30)
+        return {
+            "ok": False,
+            "rolled_back": True,
+            "message": f"Failed to start OpenVPN with version #{target.get('number')}; kept previous active configuration.",
+            "log": err_log,
+        }
+
+    entry = record_history(
+        restored_cfg,
+        restored_srv,
+        restored_cli,
+        author=author,
+        note=f"Restored from #{target.get('number')} ({target.get('note', '')})"[:120],
+    )
+    return {
+        "ok": True,
+        "version_id": entry["id"],
+        "message": f"Restored configuration version #{target.get('number')} and restarted OpenVPN.",
+    }
+
+
+def process_request() -> int:
+    if not REQ_FILE.is_file():
+        return 0
+    try:
+        req = json.loads(REQ_FILE.read_text(encoding="utf-8"))
+    except Exception as exc:
+        REQ_FILE.unlink(missing_ok=True)
+        atomic_write(RES_FILE, json.dumps({"ok": False, "message": f"Malformed request: {exc}"}), 0o600)
+        return 1
+
+    REQ_FILE.unlink(missing_ok=True)
+    req_id = str(req.get("request_id", ""))
+    action = str(req.get("action", ""))
+    author = str(req.get("author", "admin"))[:64]
+    payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
+
+    try:
+        if action == "apply_config":
+            result = handle_apply_config(payload, author)
+        elif action == "rollback_config":
+            result = handle_rollback(str(payload.get("version_id", "")), author)
+        elif action == "renew_server_cert":
+            renew_server_certificate()
+            cfg = load_settings()
+            srv, cli = render_configs(cfg)
+            write_active_files(cfg, srv, cli)
+            ok, err_log = restart_and_verify_service()
+            if not ok:
+                result = {"ok": False, "message": "Server certificate renewed, but OpenVPN failed to restart.", "log": err_log}
+            else:
+                record_history(cfg, srv, cli, author=author, note="Renewed server certificate")
+                result = {
+                    "ok": True,
+                    "message": "Server certificate renewed and applied. Existing client .ovpn profiles remain valid.",
+                }
+        elif action == "regenerate_all_certs":
+            cfg = load_settings()
+            init_pki(force=True, domain=cfg.get("vpn_host", ""))
+            srv, cli = render_configs(cfg)
+            write_active_files(cfg, srv, cli)
+            ok, err_log = restart_and_verify_service()
+            if not ok:
+                result = {"ok": False, "message": "PKI regenerated, but OpenVPN failed to restart.", "log": err_log}
+            else:
+                record_history(cfg, srv, cli, author=author, note="Regenerated full PKI (CA + Server + TLS key)")
+                result = {
+                    "ok": True,
+                    "message": "Full PKI (CA, server certificate, and TLS key) regenerated. Users must download the new .ovpn profile.",
+                }
+        elif action == "disconnect_client":
+            msg = disconnect_client_via_mgmt(str(payload.get("target", "")))
+            result = {"ok": not msg.startswith("ERROR:"), "message": msg}
+        elif action == "restart_service":
+            ok, err_log = restart_and_verify_service()
+            result = (
+                {"ok": True, "message": "OpenVPN service restarted successfully."}
+                if ok
+                else {"ok": False, "message": "OpenVPN service failed to restart.", "log": err_log}
+            )
+        else:
+            result = {"ok": False, "message": f"Unknown action '{action}'."}
+    except Exception as exc:
+        result = {"ok": False, "message": str(exc)}
+
+    result["request_id"] = req_id
+    result["completed_at"] = now_iso()
+    atomic_write(RES_FILE, json.dumps(result, indent=2) + "\n", mode=0o600)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=f"Management helper for {APP}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_pki = sub.add_parser("init-pki")
+    p_pki.add_argument("--force", action="store_true")
+    p_pki.add_argument("--domain", default="")
+
+    p_init = sub.add_parser("init-settings")
+    p_init.add_argument("--domain", required=True)
+    p_init.add_argument("--port", type=int, default=1194)
+    p_init.add_argument("--protocol", default="udp")
+    p_init.add_argument("--default-route", default="1")
+    p_init.add_argument("--dns-provider", default="google")
+    p_init.add_argument("--custom-dns", default="")
+
+    p_render = sub.add_parser("render")
+    p_render.add_argument("--author", default="system")
+    p_render.add_argument("--note", default="")
+    p_render.add_argument("--record-history", action="store_true")
+
+    p_host = sub.add_parser("update-host")
+    p_host.add_argument("--old-domain", required=True)
+    p_host.add_argument("--new-domain", required=True)
+
+    sub.add_parser("renew-server-cert")
+    sub.add_parser("regenerate-all-certs")
+    sub.add_parser("process-request")
+
+    args = parser.parse_args()
+
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    (CONF_DIR / "history").mkdir(parents=True, exist_ok=True)
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    chown_app(CONF_DIR, 0o700)
+    chown_app(CONF_DIR / "history", 0o700)
+    chown_app(RUNTIME_DIR, 0o750)
+
+    if args.cmd == "init-pki":
+        init_pki(force=args.force, domain=args.domain)
+        return 0
+
+    if args.cmd == "init-settings":
+        def_route = str(args.default_route).lower() in ("1", "true", "yes")
+        cfg = default_settings(args.domain)
+        cfg = validate_and_normalize_settings(
+            {
+                "vpn_host": args.domain,
+                "port": args.port,
+                "protocol": args.protocol,
+                "default_route": def_route,
+                "dns_provider": args.dns_provider,
+                "custom_dns": args.custom_dns,
+            },
+            cfg,
+        )
+        srv, cli = render_configs(cfg)
+        write_active_files(cfg, srv, cli)
+        record_history(cfg, srv, cli, author="installer", note="Initial installation")
+        return 0
+
+    if args.cmd == "render":
+        cfg = load_settings()
+        srv, cli = render_configs(cfg)
+        write_active_files(cfg, srv, cli)
+        if args.record_history or not load_history():
+            record_history(cfg, srv, cli, author=args.author, note=args.note or "Configuration updated")
+        return 0
+
+    if args.cmd == "update-host":
+        cfg = load_settings()
+        if cfg.get("vpn_host") == args.old_domain:
+            cfg["vpn_host"] = args.new_domain
+            srv, cli = render_configs(cfg)
+            write_active_files(cfg, srv, cli)
+            record_history(cfg, srv, cli, author="system", note=f"Domain changed to {args.new_domain}")
+        return 0
+
+    if args.cmd == "renew-server-cert":
+        renew_server_certificate()
+        cfg = load_settings()
+        srv, cli = render_configs(cfg)
+        write_active_files(cfg, srv, cli)
+        return 0
+
+    if args.cmd == "regenerate-all-certs":
+        cfg = load_settings()
+        init_pki(force=True, domain=cfg.get("vpn_host", ""))
+        srv, cli = render_configs(cfg)
+        write_active_files(cfg, srv, cli)
+        return 0
+
+    if args.cmd == "process-request":
+        return process_request()
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

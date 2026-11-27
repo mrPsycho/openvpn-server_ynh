@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for privileged admin actions from __APP__ web interface
+
+[Path]
+PathModified=__INSTALL_DIR__/runtime/ctl.trigger
+Unit=__APP__-ctl.service
+
+[Install]
+WantedBy=multi-user.target

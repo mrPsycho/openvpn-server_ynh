@@ -1,0 +1,10 @@
+#!/bin/bash
+
+source /usr/share/yunohost/helpers
+
+app="$YNH_APP_INSTANCE_NAME"
+install_dir=$(ynh_app_setting_get --app="$app" --key=install_dir)
+
+if [ -x "$install_dir/bin/ovpn-firewall" ] && systemctl is-active --quiet "$app"; then
+    "$install_dir/bin/ovpn-firewall" up || true
+fi

@@ -1,0 +1,141 @@
+#!/bin/bash
+# Manage dedicated iptables chains and IPv4 forwarding for __APP__.
+# Invoked as root via systemd ExecStartPre/ExecStopPost and post_iptable_rules hook.
+
+set -u
+
+APP="__APP__"
+INSTALL_DIR="__INSTALL_DIR__"
+SERVER_CONF="$INSTALL_DIR/conf/server.conf"
+SETTINGS_JSON="$INSTALL_DIR/conf/settings.json"
+TUN_DEV="tun_ynh_ovpn"
+
+CHAIN_IN="ovpn_ynh_in"
+CHAIN_FWD="ovpn_ynh_fwd"
+CHAIN_NAT="ovpn_ynh_nat"
+
+read_net_params() {
+    python3 - "$SERVER_CONF" "$SETTINGS_JSON" <<'PY'
+import ipaddress
+import json
+import re
+import sys
+from pathlib import Path
+
+server_conf = Path(sys.argv[1])
+settings_json = Path(sys.argv[2])
+
+port = 1194
+proto = "udp"
+subnet = "10.8.0.0"
+netmask = "255.255.255.0"
+
+if settings_json.is_file():
+    try:
+        data = json.loads(settings_json.read_text(encoding="utf-8"))
+        port = int(data.get("port", port))
+        proto = str(data.get("protocol", proto)).lower()
+        subnet = str(data.get("subnet", subnet))
+        netmask = str(data.get("netmask", netmask))
+    except Exception:
+        pass
+
+if server_conf.is_file():
+    try:
+        for raw in server_conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            m_port = re.match(r"^port\s+(\d+)\b", line)
+            if m_port:
+                port = int(m_port.group(1))
+            m_proto = re.match(r"^proto\s+(udp|tcp)(?:6|-server)?\b", line, re.I)
+            if m_proto:
+                proto = m_proto.group(1).lower()
+            m_srv = re.match(r"^server\s+(\S+)\s+(\S+)\b", line)
+            if m_srv:
+                subnet, netmask = m_srv.group(1), m_srv.group(2)
+    except Exception:
+        pass
+
+if proto not in ("udp", "tcp"):
+    proto = "udp"
+if not (1 <= port <= 65535):
+    port = 1194
+
+try:
+    cidr = ipaddress.IPv4Network(f"{subnet}/{netmask}", strict=False).with_prefixlen
+except Exception:
+    cidr = "10.8.0.0/24"
+
+print(f"{port} {proto} {cidr}")
+PY
+}
+
+fw_up() {
+    local params port proto cidr
+    params="$(read_net_params)"
+    read -r port proto cidr <<<"$params"
+
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+    if ! command -v iptables >/dev/null 2>&1; then
+        return 0
+    fi
+
+    # Filter INPUT chain for VPN port and tunnel interface
+    iptables -w -N "$CHAIN_IN" 2>/dev/null || iptables -w -F "$CHAIN_IN"
+    iptables -w -A "$CHAIN_IN" -p "$proto" --dport "$port" -j ACCEPT
+    iptables -w -A "$CHAIN_IN" -i "$TUN_DEV" -j ACCEPT
+    iptables -w -C INPUT -j "$CHAIN_IN" 2>/dev/null || iptables -w -I INPUT 1 -j "$CHAIN_IN"
+
+    # Filter FORWARD chain for VPN client traffic
+    iptables -w -N "$CHAIN_FWD" 2>/dev/null || iptables -w -F "$CHAIN_FWD"
+    iptables -w -A "$CHAIN_FWD" -i "$TUN_DEV" -j ACCEPT
+    iptables -w -A "$CHAIN_FWD" -o "$TUN_DEV" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    iptables -w -A "$CHAIN_FWD" -s "$cidr" -j ACCEPT
+    iptables -w -A "$CHAIN_FWD" -d "$cidr" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    iptables -w -C FORWARD -j "$CHAIN_FWD" 2>/dev/null || iptables -w -I FORWARD 1 -j "$CHAIN_FWD"
+
+    # NAT POSTROUTING masquerade chain
+    iptables -w -t nat -N "$CHAIN_NAT" 2>/dev/null || iptables -w -t nat -F "$CHAIN_NAT"
+    iptables -w -t nat -A "$CHAIN_NAT" -s "$cidr" ! -d "$cidr" -j MASQUERADE
+    iptables -w -t nat -C POSTROUTING -j "$CHAIN_NAT" 2>/dev/null || iptables -w -t nat -A POSTROUTING -j "$CHAIN_NAT"
+}
+
+fw_down() {
+    if ! command -v iptables >/dev/null 2>&1; then
+        return 0
+    fi
+
+    while iptables -w -C INPUT -j "$CHAIN_IN" 2>/dev/null; do
+        iptables -w -D INPUT -j "$CHAIN_IN" 2>/dev/null || break
+    done
+    iptables -w -F "$CHAIN_IN" 2>/dev/null || true
+    iptables -w -X "$CHAIN_IN" 2>/dev/null || true
+
+    while iptables -w -C FORWARD -j "$CHAIN_FWD" 2>/dev/null; do
+        iptables -w -D FORWARD -j "$CHAIN_FWD" 2>/dev/null || break
+    done
+    iptables -w -F "$CHAIN_FWD" 2>/dev/null || true
+    iptables -w -X "$CHAIN_FWD" 2>/dev/null || true
+
+    while iptables -w -t nat -C POSTROUTING -j "$CHAIN_NAT" 2>/dev/null; do
+        iptables -w -t nat -D POSTROUTING -j "$CHAIN_NAT" 2>/dev/null || break
+    done
+    iptables -w -t nat -F "$CHAIN_NAT" 2>/dev/null || true
+    iptables -w -t nat -X "$CHAIN_NAT" 2>/dev/null || true
+}
+
+case "${1:-}" in
+    up)
+        fw_up
+        ;;
+    down)
+        fw_down
+        ;;
+    *)
+        echo "Usage: $0 {up|down}" >&2
+        exit 1
+        ;;
+esac

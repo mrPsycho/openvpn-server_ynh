@@ -1,11 +1,22 @@
 #!/bin/bash
 
+#=================================================
+# IMPORT GENERIC HELPERS
+#=================================================
+
+source ../settings/scripts/_common.sh
 source /usr/share/yunohost/helpers
-source _common.sh
 
-ynh_script_progression "Backing up OpenVPN service..."
+#=================================================
+# DECLARE FILES AND DIRECTORIES TO BACKUP
+#=================================================
+ynh_print_info "Declaring files to be backed up..."
 
-# Backup configuration and certificates
-ynh_backup "$ovpn_dir"
+ynh_backup "$install_dir"
+ynh_backup "/etc/sysctl.d/99-$app.conf"
 
-ynh_script_progression "Backup completed"
+#=================================================
+# END OF SCRIPT
+#=================================================
+
+ynh_print_info "Backup script completed for $app."

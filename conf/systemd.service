@@ -1,0 +1,45 @@
+[Unit]
+Description=OpenVPN server (__APP__)
+After=network-online.target slapd.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=__APP__
+Group=__APP__
+WorkingDirectory=__INSTALL_DIR__/conf
+ExecStartPre=+__INSTALL_DIR__/bin/ovpn-firewall up
+ExecStart=/usr/sbin/openvpn --config __INSTALL_DIR__/conf/server.conf --status __INSTALL_DIR__/runtime/status.log 5 --status-version 2 --management __INSTALL_DIR__/runtime/mgmt.sock unix --management-client-user __APP__ --suppress-timestamps
+ExecReload=/bin/kill -HUP $MAINPID
+ExecStopPost=+__INSTALL_DIR__/bin/ovpn-firewall down
+KillMode=process
+Restart=on-failure
+RestartSec=5s
+StandardOutput=append:/var/log/__APP__/openvpn.log
+StandardError=inherit
+
+# Capabilities required for TUN interface creation, routing, and port binding
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+
+# Sandboxing options to harden security
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProtectClock=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @debug @module @mount @obsolete @reboot @swap @cpu-emulation
+
+[Install]
+WantedBy=multi-user.target

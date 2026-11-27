@@ -6,44 +6,34 @@ set -e
 
 echo "=== Testing OpenVPN Server Package Installation ==="
 
-# Remove any existing installation first
-echo "Removing any existing installation..."
-yunohost app remove openvpn-server --force 2>/dev/null || true
+MAIN_DOMAIN=$(yunohost domain list --output-as json | jq -r '.main')
 
-# Install with command-line arguments to avoid interactive prompts
-echo "Installing OpenVPN server package..."
+echo "Removing any existing installation..."
+yunohost app remove openvpn-server --purge 2>/dev/null || true
+
+echo "Installing OpenVPN server package on ${MAIN_DOMAIN}/openvpn..."
 yunohost app install https://github.com/mrPsycho/openvpn-server_ynh \
-  --args port=1194 \
-  --args protocol=udp \
-  --args default_route=true \
-  --args dns_provider=google \
+  --args "domain=${MAIN_DOMAIN}&path=/openvpn&init_main_permission=all_users&port=1194&protocol=udp&default_route=true&dns_provider=google" \
   --force
 
 echo ""
 echo "=== Installation Complete. Checking files ==="
 
-# Check if config files exist
-OVPN_DIR="/etc/openvpn/server/openvpn-server"
+INSTALL_DIR="/var/www/openvpn-server"
+ls -la "$INSTALL_DIR/conf"
 
-echo "Listing $OVPN_DIR:"
-ls -la "$OVPN_DIR"
-
-echo ""
-echo "=== Checking openvpn.conf file ==="
-if [ -f "$OVPN_DIR/openvpn.conf" ]; then
-    echo "✓ openvpn.conf file found!"
-    echo "File size: $(stat -f%z "$OVPN_DIR/openvpn.conf" 2>/dev/null || stat -c%s "$OVPN_DIR/openvpn.conf")"
-    echo ""
-    echo "First 10 lines of openvpn.conf:"
-    head -10 "$OVPN_DIR/openvpn.conf"
+if [ -f "$INSTALL_DIR/conf/client-base.ovpn" ]; then
+    echo "✓ client-base.ovpn generated ($(stat -c%s "$INSTALL_DIR/conf/client-base.ovpn") bytes)"
+    head -12 "$INSTALL_DIR/conf/client-base.ovpn"
 else
-    echo "✗ openvpn.conf file NOT found!"
+    echo "✗ client-base.ovpn NOT found!"
     exit 1
 fi
 
 echo ""
 echo "=== Checking service status ==="
-systemctl status openvpn-server@openvpn-server || echo "Note: Service may not be running in test environment"
+systemctl status openvpn-server --no-pager || true
+systemctl status openvpn-server-ctl.path --no-pager || true
 
 echo ""
 echo "=== Test Complete ==="
